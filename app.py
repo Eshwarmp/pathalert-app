@@ -1,5 +1,7 @@
 import csv
 import io
+import os
+import urllib.request
 import json
 import time
 import tempfile
@@ -164,6 +166,25 @@ def clear_history() -> None:
 # ---------------------------------------------------------------------------
 # Helpers: Model Loading & Voice Alert
 # ---------------------------------------------------------------------------
+def ensure_model_file(model_path: Path) -> Path:
+    """Download best.pt automatically in cloud deployments if MODEL_URL is configured."""
+    if model_path.exists() and model_path.is_file():
+        return model_path
+
+    model_url = os.environ.get("MODEL_URL", "")
+    if not model_url:
+        try:
+            model_url = st.secrets.get("MODEL_URL", "")
+        except Exception:
+            model_url = ""
+
+    if model_url:
+        with st.spinner("Downloading YOLOv11m weights (one-time setup)..."):
+            model_path.parent.mkdir(parents=True, exist_ok=True)
+            urllib.request.urlretrieve(model_url, str(model_path))
+    return model_path
+
+
 @st.cache_resource(show_spinner="Loading YOLOv11m model weights...")
 def load_yolo_model(model_path: str) -> YOLO:
     return YOLO(model_path)
@@ -258,7 +279,7 @@ with st.sidebar:
         help="Place your >100MB best.pt file in this folder or paste its full local path.",
     )
 
-    model_file = Path(model_path_input).expanduser()
+    model_file = ensure_model_file(Path(model_path_input).expanduser())
     model = None
 
     if model_file.exists() and model_file.is_file():
@@ -450,66 +471,102 @@ with tab_vid:
                         mime="video/mp4",
                     )
 
-# === TAB 3: LIVE WEBCAM DEMO ===
+# === TAB 3: LIVE WEBCAM / MOBILE CAMERA ===
 with tab_cam:
-    st.info(
-        "Click **Start Webcam** below during your live presentation to run real-time YOLOv11m inference."
+    cam_mode = st.radio(
+        "Camera Mode",
+        ["📱 Browser / Phone Camera Snapshot", "💻 Local Laptop Webcam (OpenCV)"],
+        horizontal=True,
     )
-    cam_index = st.number_input("Camera Index", min_value=0, max_value=5, value=0, step=1)
-    run_cam = st.toggle("Start Webcam", value=False)
-    cam_alert_box = st.empty()
-    cam_frame_box = st.empty()
-    cam_fps_box = st.empty()
 
-    if run_cam:
-        if model is None:
-            st.error("Load `best.pt` in the sidebar before starting the webcam.")
-        else:
-            cap = cv2.VideoCapture(int(cam_index))
-            if not cap.isOpened():
-                st.error(f"Unable to access camera index {cam_index}.")
+    if cam_mode == "📱 Browser / Phone Camera Snapshot":
+        st.info("Works on both **phones and laptops** in the cloud—snap a photo to detect hazards immediately.")
+        cam_photo = st.camera_input("Take a road or sidewalk photo")
+        if cam_photo is not None:
+            pil_cam = Image.open(cam_photo).convert("RGB")
+            if model is None:
+                st.warning("Load `best.pt` in the sidebar first.")
             else:
-                last_voice_time = 0.0
-                while run_cam and cap.isOpened():
-                    t0 = time.perf_counter()
-                    ret, frame = cap.read()
-                    if not ret:
-                        st.warning("Camera feed ended.")
-                        break
+                t0 = time.perf_counter()
+                res = model.predict(source=pil_cam, conf=conf_threshold, iou=iou_threshold, verbose=False)[0]
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                annotated_rgb = cv2.cvtColor(res.plot(), cv2.COLOR_BGR2RGB)
+                counts, rows = summarize_detections(res, model.names)
 
-                    res = model.predict(
-                        source=frame,
-                        conf=conf_threshold,
-                        iou=iou_threshold,
-                        verbose=False,
-                    )[0]
-                    annotated = res.plot()
-                    fps_val = 1.0 / max(time.perf_counter() - t0, 1e-6)
-                    counts, _ = summarize_detections(res, model.names)
-
-                    if counts:
-                        summary_str = ", ".join(f"{v} {k}" for k, v in counts.items())
-                        cam_alert_box.markdown(
-                            f'<div class="alert-danger">⚠️ LIVE ALERT: {summary_str}</div>',
-                            unsafe_allow_html=True,
-                        )
-                        if voice_alerts and (time.time() - last_voice_time > 4.0):
-                            speak_alert(f"Caution. {', '.join(counts.keys())} detected")
-                            last_voice_time = time.time()
-                    else:
-                        cam_alert_box.markdown(
-                            '<div class="alert-safe">✅ Path Clear</div>',
-                            unsafe_allow_html=True,
-                        )
-
-                    cam_frame_box.image(
-                        cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB),
-                        use_container_width=True,
+                run_key = (cam_photo.name, cam_photo.size, round(conf_threshold, 2), round(iou_threshold, 2))
+                if st.session_state.get("last_logged_cam_key") != run_key:
+                    save_history_entry(
+                        filename=f"camera_{datetime.now().strftime('%H%M%S')}.jpg",
+                        test_type="Camera",
+                        counts=counts,
+                        latency_ms=elapsed_ms,
+                        conf_thresh=conf_threshold,
+                        annotated_rgb=annotated_rgb,
                     )
-                    cam_fps_box.caption(f"Live Inference Speed: {fps_val:.1f} FPS")
+                    st.session_state["last_logged_cam_key"] = run_key
 
-                cap.release()
+                render_alert_banner(counts, voice_alerts)
+                st.image(annotated_rgb, caption=f"Inference Latency: {elapsed_ms:.1f} ms", use_container_width=True)
+                if rows:
+                    st.dataframe(rows, use_container_width=True, hide_index=True)
+    else:
+        st.info(
+            "Click **Start Webcam** below when running locally on your laptop for real-time YOLOv11m video inference."
+        )
+        cam_index = st.number_input("Camera Index", min_value=0, max_value=5, value=0, step=1)
+        run_cam = st.toggle("Start Webcam", value=False)
+        cam_alert_box = st.empty()
+        cam_frame_box = st.empty()
+        cam_fps_box = st.empty()
 
+        if run_cam:
+            if model is None:
+                st.error("Load `best.pt` in the sidebar before starting the webcam.")
+            else:
+                cap = cv2.VideoCapture(int(cam_index))
+                if not cap.isOpened():
+                    st.error(f"Unable to access camera index {cam_index}.")
+                else:
+                    last_voice_time = 0.0
+                    while run_cam and cap.isOpened():
+                        t0 = time.perf_counter()
+                        ret, frame = cap.read()
+                        if not ret:
+                            st.warning("Camera feed ended.")
+                            break
+
+                        res = model.predict(
+                            source=frame,
+                            conf=conf_threshold,
+                            iou=iou_threshold,
+                            verbose=False,
+                        )[0]
+                        annotated = res.plot()
+                        fps_val = 1.0 / max(time.perf_counter() - t0, 1e-6)
+                        counts, _ = summarize_detections(res, model.names)
+
+                        if counts:
+                            summary_str = ", ".join(f"{v} {k}" for k, v in counts.items())
+                            cam_alert_box.markdown(
+                                f'<div class="alert-danger">⚠️ LIVE ALERT: {summary_str}</div>',
+                                unsafe_allow_html=True,
+                            )
+                            if voice_alerts and (time.time() - last_voice_time > 4.0):
+                                speak_alert(f"Caution. {', '.join(counts.keys())} detected")
+                                last_voice_time = time.time()
+                        else:
+                            cam_alert_box.markdown(
+                                '<div class="alert-safe">✅ Path Clear</div>',
+                                unsafe_allow_html=True,
+                            )
+
+                        cam_frame_box.image(
+                            cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB),
+                            use_container_width=True,
+                        )
+                        cam_fps_box.caption(f"Live Inference Speed: {fps_val:.1f} FPS")
+
+                    cap.release()
 # === TAB 4: TESTING HISTORY ===
 with tab_hist:
     history = load_history()
